@@ -1,10 +1,11 @@
-"""YT Downloader: run it, use the page that opens. Files are saved to the Downloads folder."""
-import os, socket, sys, threading, webbrowser
+"""YT Downloader: run it, use the window that opens. Files are saved to the Downloads folder."""
+import os, socket, subprocess, sys, threading, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import deno, imageio_ffmpeg, yt_dlp
+from yt_dlp.utils import Popen  # hides the console window of child processes on Windows
 
 PORT = 8765
 ORIGIN = f"127.0.0.1:{PORT}"
@@ -12,41 +13,51 @@ OUT = Path.home() / "Downloads"
 HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 QUALITIES = {"2160", "1440", "1080", "720", "480"}
 FORMATS = {"mp4", "mkv", "mp3", "m4a"}
+# H.264 encoders to try in order: the graphics chip first (many times faster), software last (always works)
+ENCODERS = {"darwin": ["h264_videotoolbox"], "win32": ["h264_nvenc", "h264_qsv", "h264_amf"]}.get(sys.platform, ["h264_nvenc"]) + ["libx264"]
 
 PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>YT Downloader</title>
 <style>
-body{font:16px system-ui;max-width:560px;margin:12vh auto;padding:0 16px}
-input,select,button{font:inherit;padding:10px;box-sizing:border-box;width:100%;margin:4px 0 12px}
-button{cursor:pointer} pre{white-space:pre-wrap;color:#555}
+body{font:16px system-ui;max-width:560px;margin:8vh auto;padding:0 16px}
+input,select,button,progress{font:inherit;box-sizing:border-box;width:100%;margin:4px 0 12px}
+input,select,button{padding:10px} button{cursor:pointer} progress{height:18px} small{color:#555}
 </style>
 <h1>YT Downloader</h1>
 <form id=f>
 <label for=url>YouTube link</label>
-<input id=url name=url type=url required placeholder="https://www.youtube.com/watch?v=...">
+<input id=url name=url type=url required autofocus placeholder="Paste a link and press Enter">
 <label for=fmt>Format</label>
-<select id=fmt name=fmt><option value=mp4>MP4 video (H.264, works in Premiere Pro)<option value=mkv>MKV video (original, fastest, for VLC)<option value=mp3>MP3 audio<option value=m4a>M4A audio</select>
+<select id=fmt name=fmt><option value=mp4>MP4 video (works in Premiere Pro)<option value=mkv>MKV video (original, for VLC)<option value=mp3>MP3 audio<option value=m4a>M4A audio</select>
 <label for=q>Max video quality</label>
-<select id=q name=q><option value=2160>4K (2160p)<option value=1440>1440p<option value=1080>1080p<option value=720>720p<option value=480>480p</select>
-<p>MP4 above 1080p is converted after downloading, which can take several minutes.</p>
+<select id=q name=q><option value=2160>4K (2160p)<option value=1440>1440p<option value=1080 selected>1080p (fastest)<option value=720>720p<option value=480>480p</select>
+<small>MP4 above 1080p is converted after downloading so it opens in Premiere Pro. That step takes extra time.</small>
 <button id=go>Download</button>
 </form>
-<p id=msg role=status></p><pre id=log></pre>
+<div id=stage></div>
+<progress id=bar max=100 hidden aria-labelledby=stage></progress>
+<p id=msg role=status></p>
 <script>
 f.onsubmit = async e => {
-  e.preventDefault(); go.disabled = true; msg.textContent = "Downloading…"; log.textContent = "";
-  let last = "Failed: the app is not running.";
+  e.preventDefault(); go.disabled = true; msg.textContent = ""; bar.hidden = false; bar.removeAttribute("value");
+  let last = "Failed: the app stopped responding. Close it and open it again.", buf = "";
   try {
     const r = await fetch("/download?" + new URLSearchParams(new FormData(f)));
     const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
     for (;;) {
       const {value, done} = await rd.read();
       if (done) break;
-      last = value.trim().split("\\n").pop() || last;
-      log.textContent = last;
+      const lines = (buf + value).split("\\n"); buf = lines.pop();
+      for (const l of lines) {
+        const [p, pct, label] = l.split("\\t");
+        if (p !== "P") { if (l) last = l; continue; }
+        stage.textContent = label + (pct ? " " + Math.round(pct) + "%" : "");
+        if (pct) bar.value = pct; else bar.removeAttribute("value");
+      }
     }
+    if (buf) last = buf;
   } catch {}
-  msg.textContent = last; log.textContent = ""; go.disabled = false;
+  bar.hidden = true; stage.textContent = ""; msg.textContent = last; go.disabled = false;
 };
 </script>"""
 
@@ -59,34 +70,73 @@ def ok_url(url):
 def ytdlp_args(url, q, fmt):
     if fmt in ("mp3", "m4a"):
         kind = ["-x", "--audio-format", fmt]
-    elif fmt == "mp4" and int(q) > 1080:
-        # above 1080p YouTube only has AV1/VP9, which Premiere Pro can't import: convert to H.264/AAC
-        # shortcut: always converts and shows no progress while converting; check the codec first if that gets annoying
-        kind = ["-S", f"res:{q},hdr:sdr", "--merge-output-format", "mkv", "--recode-video", "mp4", "--postprocessor-args",
-                "VideoConvertor:-c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p -c:a aac -b:a 192k"]
-    elif fmt == "mp4":  # H.264/AAC exists natively up to 1080p: no conversion needed
-        kind = ["-S", f"res:{q},vcodec:h264,acodec:aac", "--merge-output-format", "mp4"]
+    elif fmt == "mp4":  # prefer H.264/AAC (native up to 1080p, no conversion); above that convert() fixes the codec
+        kind = ["-S", f"res:{q},hdr:sdr,vcodec:h264,acodec:aac", "--merge-output-format", "mp4"]
     else:
         kind = ["-S", f"res:{q}", "--merge-output-format", "mkv"]
-    return ["--no-playlist", "--newline", "--no-colors", "--force-overwrites",
+    return ["--no-playlist", "--no-colors", "--force-overwrites",
             "--ffmpeg-location", imageio_ffmpeg.get_ffmpeg_exe(),
             "--js-runtimes", f"deno:{deno.find_deno_bin()}",
             "-o", str(OUT / "%(title).100s.%(ext)s"), *kind, "--", url]
 
 
-class Log:  # yt-dlp logger that streams every line to the browser
-    def __init__(self, out):
-        self.out = out
+def convert(path, info, step):
+    """Re-encode in place to H.264/AAC when needed: Premiere Pro can't import AV1, VP9 or Opus."""
+    v_ok = (info.get("vcodec") or "").startswith("avc1")
+    a_ok = (info.get("acodec") or "").startswith("mp4a")
+    if v_ok and a_ok:
+        return
+    dur = info.get("duration") or 0
+    rate = "45M" if (info.get("height") or 0) > 1440 else "20M"
+    tmp = path + ".h264.mp4"
+    err = ""
+    for enc in ["copy"] if v_ok else list(ENCODERS):
+        quality = [] if enc == "copy" else ["-pix_fmt", "yuv420p"] + (
+            ["-preset", "veryfast", "-crf", "20"] if enc == "libx264" else ["-b:v", rate])
+        p = Popen([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-nostats", "-progress", "pipe:1", "-i", path,
+                   "-c:v", enc, *quality, "-c:a", "copy" if a_ok else "aac", tmp],
+                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            step("Converting for Premiere Pro")
+            for line in p.stdout:
+                key, _, val = line.strip().partition("=")
+                if key == "out_time_us" and val.isdigit() and dur:
+                    step("Converting for Premiere Pro", min(int(val) / 1e6 / dur * 100, 100))
+            err = p.stderr.read()
+            if p.wait() == 0:
+                os.replace(tmp, path)
+                return
+        finally:  # page closed or encoder failed: don't leave ffmpeg or a half file behind
+            if p.poll() is None:
+                p.kill()
+            Path(tmp).unlink(missing_ok=True)
+        if enc in ENCODERS and enc != "libx264":
+            ENCODERS.remove(enc)  # this machine can't use it: skip it next time
+    raise RuntimeError("conversion failed: " + err[-300:])
 
-    def debug(self, m):
-        self.out.write((m + "\n").encode())
-        self.out.flush()
 
-    warning = debug
+def download(url, q, fmt, send):
+    def step(label, pct=None):  # "P<tab>percent<tab>label" lines drive the page's progress bar
+        send(f"P\t{'' if pct is None else f'{pct:.1f}'}\t{label}")
 
-    def error(self, m):
-        self.err = m
-        self.debug(m)
+    def hook(d):
+        if d["status"] == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            kind = "audio" if d["info_dict"].get("vcodec") in (None, "none") else "video"
+            step(f"Downloading {kind}", d.get("downloaded_bytes", 0) / total * 100 if total else None)
+        elif d["status"] == "finished":
+            step("Finishing")
+
+    class Log:
+        debug = warning = error = staticmethod(send)
+
+    step("Getting video info")
+    opts = yt_dlp.parse_options(ytdlp_args(url, q, fmt)).ydl_opts
+    # CLI options default to swallowing errors; make them raise so failures are reported
+    with yt_dlp.YoutubeDL({**opts, "ignoreerrors": False, "noprogress": True, "logger": Log, "progress_hooks": [hook]}) as ydl:
+        info = ydl.extract_info(url, download=True)
+    if fmt == "mp4":
+        convert(info["requested_downloads"][0]["filepath"], info, step)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -100,24 +150,29 @@ class Handler(BaseHTTPRequestHandler):
         if u.path != "/download":
             return self.reply(404, "Not found")
         qs = parse_qs(u.query)
-        url, q, fmt = (qs.get(k, [d])[0] for k, d in (("url", ""), ("q", "2160"), ("fmt", "mp4")))
+        url, q, fmt = (qs.get(k, [d])[0] for k, d in (("url", ""), ("q", "1080"), ("fmt", "mp4")))
         if not ok_url(url) or q not in QUALITIES or fmt not in FORMATS:
             return self.reply(400, "Failed: need a YouTube link, a valid quality and a valid format.")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        log = Log(self.wfile)
+
+        def send(line):
+            self.wfile.write((line + "\n").encode())
+            self.wfile.flush()
+
         try:
-            parsed = yt_dlp.parse_options(ytdlp_args(url, q, fmt))
-            with yt_dlp.YoutubeDL({**parsed.ydl_opts, "logger": log}) as ydl:
-                failed = ydl.download(parsed.urls)  # CLI options make yt-dlp return a code instead of raising
-            log.debug(f"Failed: {getattr(log, 'err', 'unknown error')}" if failed else f"Done. Saved to {OUT}")
+            download(url, q, fmt, send)
+            send(f"Done. Saved to {OUT}")
         except ConnectionError:
             pass  # page was closed: nothing left to report to
         except (Exception, SystemExit) as e:  # SystemExit: yt-dlp's option parser exits on bad options
+            why = str(e) or repr(e)
+            if "not a bot" in why:
+                why = "YouTube is asking this network to prove it is not a bot. Wait a while and try again."
             try:
-                log.debug(f"Failed: {e!r}")
+                send(f"Failed: {why}")
             except ConnectionError:
                 pass
 
@@ -137,6 +192,7 @@ if __name__ == "__main__":
     assert ok_url("https://youtu.be/abc") and ok_url("https://www.youtube.com/watch?v=abc")
     assert not ok_url("--exec=rm") and not ok_url("file:///etc/passwd") and not ok_url("https://evil.com/youtube.com")
     assert "-x" in ytdlp_args("u", "720", "mp3") and "res:720" in ytdlp_args("u", "720", "mkv")
+    assert "vcodec:h264" in ytdlp_args("u", "2160", "mp4")[-5] and ENCODERS[-1] == "libx264"
     # windowed builds have no console: give stray prints somewhere to go
     sys.stdout, sys.stderr = sys.stdout or open(os.devnull, "w"), sys.stderr or open(os.devnull, "w")
     page = f"http://{ORIGIN}"
@@ -155,5 +211,5 @@ if __name__ == "__main__":
             threading.Event().wait()
     else:
         import webview
-        webview.create_window("YT Downloader", page, width=640, height=720)
+        webview.create_window("YT Downloader", page, width=640, height=760)
         webview.start()  # returns when the window is closed, which quits the app
