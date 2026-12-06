@@ -25,9 +25,10 @@ button{cursor:pointer} pre{white-space:pre-wrap;color:#555}
 <label for=url>YouTube link</label>
 <input id=url name=url type=url required placeholder="https://www.youtube.com/watch?v=...">
 <label for=fmt>Format</label>
-<select id=fmt name=fmt><option value=mp4>MP4 video<option value=mkv>MKV video<option value=mp3>MP3 audio<option value=m4a>M4A audio</select>
+<select id=fmt name=fmt><option value=mp4>MP4 video (H.264, works in Premiere Pro)<option value=mkv>MKV video (original, fastest, for VLC)<option value=mp3>MP3 audio<option value=m4a>M4A audio</select>
 <label for=q>Max video quality</label>
 <select id=q name=q><option value=2160>4K (2160p)<option value=1440>1440p<option value=1080>1080p<option value=720>720p<option value=480>480p</select>
+<p>MP4 above 1080p is converted after downloading, which can take several minutes.</p>
 <button id=go>Download</button>
 </form>
 <p id=msg role=status></p><pre id=log></pre>
@@ -58,9 +59,15 @@ def ok_url(url):
 def ytdlp_args(url, q, fmt):
     if fmt in ("mp3", "m4a"):
         kind = ["-x", "--audio-format", fmt]
+    elif fmt == "mp4" and int(q) > 1080:
+        # above 1080p YouTube only has AV1/VP9, which Premiere Pro can't import: convert to H.264/AAC
+        # shortcut: always converts and shows no progress while converting; check the codec first if that gets annoying
+        kind = ["-S", f"res:{q},hdr:sdr", "--merge-output-format", "mkv", "--recode-video", "mp4", "--postprocessor-args",
+                "VideoConvertor:-c:v libx264 -preset veryfast -crf 18 -pix_fmt yuv420p -c:a aac -b:a 192k"]
+    elif fmt == "mp4":  # H.264/AAC exists natively up to 1080p: no conversion needed
+        kind = ["-S", f"res:{q},vcodec:h264,acodec:aac", "--merge-output-format", "mp4"]
     else:
-        # mp4 prefers H.264/AAC so it plays everywhere; 4K only exists as AV1/VP9, resolution still wins
-        kind = ["-S", f"res:{q}" + (",vcodec:h264,acodec:aac" if fmt == "mp4" else ""), "--merge-output-format", fmt]
+        kind = ["-S", f"res:{q}", "--merge-output-format", "mkv"]
     return ["--no-playlist", "--newline", "--no-colors", "--force-overwrites",
             "--ffmpeg-location", imageio_ffmpeg.get_ffmpeg_exe(),
             "--js-runtimes", f"deno:{deno.find_deno_bin()}",
