@@ -1,5 +1,5 @@
 """YT Downloader: run it, use the window that opens. Files are saved to the Downloads folder."""
-import os, socket, subprocess, sys, threading, webbrowser
+import html, os, socket, subprocess, sys, threading, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -9,7 +9,8 @@ from yt_dlp.utils import Popen  # hides the console window of child processes on
 
 PORT = 8765
 ORIGIN = f"127.0.0.1:{PORT}"
-OUT = Path.home() / "Downloads"
+CONF = Path.home() / ".ytdownloader"  # remembers the chosen save folder between launches
+window = None  # the native window, when there is one (it owns the folder picker)
 HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 QUALITIES = {"2160", "1440", "1080", "720", "480"}
 FORMATS = {"mp4", "mkv", "mp3", "m4a"}
@@ -31,6 +32,9 @@ input,select,button{padding:10px} button{cursor:pointer} progress{height:18px} s
 <select id=fmt name=fmt><option value=mp4>MP4 video (works in Premiere Pro)<option value=mkv>MKV video (original, for VLC)<option value=mp3>MP3 audio<option value=m4a>M4A audio</select>
 <label for=q>Max video quality</label>
 <select id=q name=q><option value=2160 selected>4K (2160p)<option value=1440>1440p<option value=1080>1080p (fastest)<option value=720>720p<option value=480>480p</select>
+<label for=dir>Save to</label>
+<input id=dir name=dir required value="{{DIR}}">
+<button type=button id=pick>Choose folder</button>
 <small>MP4 above 1080p is converted after downloading so it opens in Premiere Pro. That step takes extra time.</small>
 <button id=go>Download</button>
 </form>
@@ -38,6 +42,7 @@ input,select,button{padding:10px} button{cursor:pointer} progress{height:18px} s
 <progress id=bar max=100 hidden aria-labelledby=stage></progress>
 <p id=msg role=status></p>
 <script>
+pick.onclick = async () => { const d = await (await fetch("/pick")).text(); if (d) dir.value = d; };
 f.onsubmit = async e => {
   e.preventDefault(); go.disabled = true; msg.textContent = ""; bar.hidden = false; bar.removeAttribute("value");
   let last = "Failed: the app stopped responding. Close it and open it again.", buf = "";
@@ -62,12 +67,22 @@ f.onsubmit = async e => {
 </script>"""
 
 
+def save_dir():
+    try:
+        d = Path(CONF.read_text(encoding="utf-8").strip())
+        if d.is_dir():
+            return d
+    except OSError:
+        pass
+    return Path.home() / "Downloads"
+
+
 def ok_url(url):
     u = urlparse(url)
     return u.scheme in ("http", "https") and u.hostname in HOSTS
 
 
-def ytdlp_args(url, q, fmt):
+def ytdlp_args(url, q, fmt, out):
     if fmt in ("mp3", "m4a"):
         kind = ["-x", "--audio-format", fmt]
     elif fmt == "mp4":  # prefer H.264/AAC (native up to 1080p, no conversion); above that convert() fixes the codec
@@ -77,7 +92,7 @@ def ytdlp_args(url, q, fmt):
     return ["--no-playlist", "--no-colors", "--force-overwrites",
             "--ffmpeg-location", imageio_ffmpeg.get_ffmpeg_exe(),
             "--js-runtimes", f"deno:{deno.find_deno_bin()}",
-            "-o", str(OUT / "%(title).100s.%(ext)s"), *kind, "--", url]
+            "-o", os.path.join(str(out).replace("%", "%%"), "%(title).100s.%(ext)s"), *kind, "--", url]
 
 
 def convert(path, info, step):
@@ -115,7 +130,7 @@ def convert(path, info, step):
     raise RuntimeError("conversion failed: " + err[-300:])
 
 
-def download(url, q, fmt, send):
+def download(url, q, fmt, out, send):
     def step(label, pct=None):  # "P<tab>percent<tab>label" lines drive the page's progress bar
         send(f"P\t{'' if pct is None else f'{pct:.1f}'}\t{label}")
 
@@ -131,7 +146,7 @@ def download(url, q, fmt, send):
         debug = warning = error = staticmethod(send)
 
     step("Getting video info")
-    opts = yt_dlp.parse_options(ytdlp_args(url, q, fmt)).ydl_opts
+    opts = yt_dlp.parse_options(ytdlp_args(url, q, fmt, out)).ydl_opts
     # CLI options default to swallowing errors; make them raise so failures are reported
     with yt_dlp.YoutubeDL({**opts, "ignoreerrors": False, "noprogress": True, "logger": Log, "progress_hooks": [hook]}) as ydl:
         info = ydl.extract_info(url, download=True)
@@ -148,13 +163,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, "Forbidden")
         u = urlparse(self.path)
         if u.path == "/":
-            return self.reply(200, PAGE, "text/html; charset=utf-8")
+            return self.reply(200, PAGE.replace("{{DIR}}", html.escape(str(save_dir()))), "text/html; charset=utf-8")
+        if u.path == "/pick":  # native folder picker; empty answer when cancelled or there is no window
+            import webview
+            picked = window.create_file_dialog(webview.FOLDER_DIALOG) if window else None
+            return self.reply(200, picked[0] if picked else "")
         if u.path != "/download":
             return self.reply(404, "Not found")
         qs = parse_qs(u.query)
-        url, q, fmt = (qs.get(k, [d])[0] for k, d in (("url", ""), ("q", "2160"), ("fmt", "mp4")))
+        url, q, fmt, out = (qs.get(k, [d])[0] for k, d in (("url", ""), ("q", "2160"), ("fmt", "mp4"), ("dir", str(save_dir()))))
         if not ok_url(url) or q not in QUALITIES or fmt not in FORMATS:
             return self.reply(400, "Failed: need a YouTube link, a valid quality and a valid format.")
+        if not os.path.isdir(out):
+            return self.reply(400, "Failed: that folder does not exist. Choose another one.")
+        CONF.write_text(out, encoding="utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -165,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         try:
-            send(f"Done. Saved {download(url, q, fmt, send)} to {OUT}")
+            send(f"Done. Saved {download(url, q, fmt, out, send)} to {out}")
         except ConnectionError:
             pass  # page was closed: nothing left to report to
         except (Exception, SystemExit) as e:  # SystemExit: yt-dlp's option parser exits on bad options
@@ -192,8 +214,9 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     assert ok_url("https://youtu.be/abc") and ok_url("https://www.youtube.com/watch?v=abc")
     assert not ok_url("--exec=rm") and not ok_url("file:///etc/passwd") and not ok_url("https://evil.com/youtube.com")
-    assert "-x" in ytdlp_args("u", "720", "mp3") and "res:720" in ytdlp_args("u", "720", "mkv")
-    assert "vcodec:h264" in ytdlp_args("u", "2160", "mp4")[-5] and ENCODERS[-1] == "libx264"
+    assert "-x" in ytdlp_args("u", "720", "mp3", ".") and "res:720" in ytdlp_args("u", "720", "mkv", ".")
+    assert "vcodec:h264" in ytdlp_args("u", "2160", "mp4", ".")[-5] and ENCODERS[-1] == "libx264"
+    assert ytdlp_args("u", "720", "mp4", "a%b")[ytdlp_args("u", "720", "mp4", "a%b").index("-o") + 1].startswith("a%%b")
     # windowed builds have no console: give stray prints somewhere to go
     sys.stdout, sys.stderr = sys.stdout or open(os.devnull, "w"), sys.stderr or open(os.devnull, "w")
     page = f"http://{ORIGIN}"
@@ -212,5 +235,5 @@ if __name__ == "__main__":
             threading.Event().wait()
     else:
         import webview
-        webview.create_window("YT Downloader", page, width=640, height=760)
+        window = webview.create_window("YT Downloader", page, width=640, height=860)
         webview.start()  # returns when the window is closed, which quits the app
