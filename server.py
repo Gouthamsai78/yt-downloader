@@ -30,7 +30,7 @@ input,select,button{padding:10px} button{cursor:pointer} progress{height:18px} s
 <label for=fmt>Format</label>
 <select id=fmt name=fmt><option value=mp4>MP4 video (works in Premiere Pro)<option value=mkv>MKV video (original, for VLC)<option value=mp3>MP3 audio<option value=m4a>M4A audio</select>
 <label for=q>Max video quality</label>
-<select id=q name=q><option value=2160>4K (2160p)<option value=1440>1440p<option value=1080 selected>1080p (fastest)<option value=720>720p<option value=480>480p</select>
+<select id=q name=q><option value=2160 selected>4K (2160p)<option value=1440>1440p<option value=1080>1080p (fastest)<option value=720>720p<option value=480>480p</select>
 <small>MP4 above 1080p is converted after downloading so it opens in Premiere Pro. That step takes extra time.</small>
 <button id=go>Download</button>
 </form>
@@ -137,6 +137,8 @@ def download(url, q, fmt, send):
         info = ydl.extract_info(url, download=True)
     if fmt == "mp4":
         convert(info["requested_downloads"][0]["filepath"], info, step)
+    # say what was actually saved: a video without a 4K version comes out smaller than asked
+    return f"{info.get('width')}x{info['height']} video" if fmt in ("mp4", "mkv") and info.get("height") else "audio"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -150,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path != "/download":
             return self.reply(404, "Not found")
         qs = parse_qs(u.query)
-        url, q, fmt = (qs.get(k, [d])[0] for k, d in (("url", ""), ("q", "1080"), ("fmt", "mp4")))
+        url, q, fmt = (qs.get(k, [d])[0] for k, d in (("url", ""), ("q", "2160"), ("fmt", "mp4")))
         if not ok_url(url) or q not in QUALITIES or fmt not in FORMATS:
             return self.reply(400, "Failed: need a YouTube link, a valid quality and a valid format.")
         self.send_response(200)
@@ -163,8 +165,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         try:
-            download(url, q, fmt, send)
-            send(f"Done. Saved to {OUT}")
+            send(f"Done. Saved {download(url, q, fmt, send)} to {OUT}")
         except ConnectionError:
             pass  # page was closed: nothing left to report to
         except (Exception, SystemExit) as e:  # SystemExit: yt-dlp's option parser exits on bad options
