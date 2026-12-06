@@ -1,0 +1,27 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt pyinstaller pillow
+      - run: python build.py
+      - name: Check the Windows app starts and serves its page
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          ./dist/YTDownloader.exe --headless &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8765/ | grep -q "YT Downloader" && echo "up after ${i}s" && exit 0; sleep 1; done
+          echo "app did not start"; exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YTDownloader-${{ matrix.os }}
+          path: dist/
