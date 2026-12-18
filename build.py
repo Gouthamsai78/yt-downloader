@@ -12,4 +12,5 @@ PyInstaller.__main__.run([
     "--onedir" if sys.platform == "darwin" else "--onefile",
     "--collect-all", "yt_dlp_ejs", "--collect-all", "imageio_ffmpeg",
     "--add-binary", f"{deno.find_deno_bin()}{os.pathsep}bin",  # deno.find_deno_bin() looks in <bundle>/bin
+    *sys.argv[1:],  # extra PyInstaller options, e.g. --distpath dist-new while the app in dist/ is open
 ])
