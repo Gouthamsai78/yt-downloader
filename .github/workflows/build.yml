@@ -1,5 +1,7 @@
 name: build
 on: [push, workflow_dispatch]
+permissions:
+  contents: write  # lets the build attach files to the release
 jobs:
   build:
     strategy:
@@ -21,7 +23,16 @@ jobs:
           ./dist/YTDownloader.exe --headless &
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:8765/ | grep -q "YT Downloader" && echo "up after ${i}s" && exit 0; sleep 1; done
           echo "app did not start"; exit 1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: YTDownloader-${{ matrix.os }}
-          path: dist/
+      # release files instead of build artifacts: the private repo's artifact storage quota fills up after a few builds
+      - name: Publish the build to the "latest" release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          if [ "$RUNNER_OS" = "macOS" ]; then ditto -c -k --keepParent YTDownloader.app YTDownloader-mac.zip; F=YTDownloader-mac.zip
+          elif [ "$RUNNER_OS" = "Windows" ]; then F=YTDownloader.exe
+          else mv YTDownloader YTDownloader-linux; F=YTDownloader-linux; fi
+          gh release view latest >/dev/null 2>&1 || gh release create latest --title "Latest build" --notes "Built automatically from the newest commit." || true
+          gh release upload latest "$F" --clobber
