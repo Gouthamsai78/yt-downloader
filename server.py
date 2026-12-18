@@ -11,8 +11,6 @@ PORT = 8765
 ORIGIN = f"127.0.0.1:{PORT}"
 CONF = Path.home() / ".ytdownloader"  # remembers the chosen save folder between launches
 window = None  # the native window, when there is one (it owns the folder picker)
-# shortcut: Pinterest country sites (pinterest.co.uk, pinterest.de, ...) are not listed; add them if users paste those
-SITES = ("youtube.com", "youtu.be", "instagram.com", "pinterest.com", "pin.it")  # subdomains allowed too
 QUALITIES = {"2160", "1440", "1080", "720", "480"}
 FORMATS = {"mp4", "mkv", "mp3", "m4a"}
 # H.264 encoders to try in order: the graphics chip first (many times faster), software last (always works)
@@ -27,7 +25,7 @@ input,select,button{padding:10px} button{cursor:pointer} progress{height:18px} s
 </style>
 <h1>YT Downloader</h1>
 <form id=f>
-<label for=url>Video link (YouTube, Instagram or Pinterest)</label>
+<label for=url>Video link (YouTube, Instagram, Pinterest, TikTok, X, Facebook and most other sites)</label>
 <input id=url name=url type=url required autofocus placeholder="Paste a link and press Enter">
 <label for=fmt>Format</label>
 <select id=fmt name=fmt><option value=mp4>MP4 video (works in Premiere Pro)<option value=mkv>MKV video (original, for VLC)<option value=mp3>MP3 audio<option value=m4a>M4A audio</select>
@@ -80,8 +78,8 @@ def save_dir():
 
 def ok_url(url):
     u = urlparse(url)
-    host = u.hostname or ""
-    return u.scheme in ("http", "https") and any(host == s or host.endswith("." + s) for s in SITES)
+    # any web link is allowed (yt-dlp decides if the site is supported); never local files or option-looking text
+    return u.scheme in ("http", "https") and bool(u.hostname)
 
 
 def ytdlp_args(url, q, fmt, out):
@@ -177,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(u.query)
         url, q, fmt, out = (qs.get(k, [d])[0] for k, d in (("url", ""), ("q", "2160"), ("fmt", "mp4"), ("dir", str(save_dir()))))
         if not ok_url(url) or q not in QUALITIES or fmt not in FORMATS:
-            return self.reply(400, "Failed: need a YouTube, Instagram or Pinterest link, a valid quality and a valid format.")
+            return self.reply(400, "Failed: need a web link starting with http, a valid quality and a valid format.")
         if not os.path.isdir(out):
             return self.reply(400, "Failed: that folder does not exist. Choose another one.")
         CONF.write_text(out, encoding="utf-8")
@@ -198,6 +196,10 @@ class Handler(BaseHTTPRequestHandler):
             why = str(e) or repr(e)
             if "instagram" in url and ("login" in why.lower() or "empty media response" in why.lower()):
                 why = "Instagram only shows this post to logged-in users, so the app cannot download it."
+            elif "Unsupported URL" in why:
+                why = "This site is not supported, or this page has no video the app can find."
+            elif "DRM" in why:
+                why = "This video is copy-protected (DRM), so it cannot be downloaded."
             elif "not a bot" in why:
                 why = "YouTube is asking this network to prove it is not a bot. Wait a while and try again."
             try:
@@ -220,8 +222,8 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     assert ok_url("https://youtu.be/abc") and ok_url("https://www.youtube.com/watch?v=abc")
     assert ok_url("https://www.instagram.com/reel/abc/") and ok_url("https://in.pinterest.com/pin/1/") and ok_url("https://pin.it/abc")
-    assert not ok_url("https://notinstagram.com/reel/abc/") and not ok_url("https://instagram.com.evil.com/x")
-    assert not ok_url("--exec=rm") and not ok_url("file:///etc/passwd") and not ok_url("https://evil.com/youtube.com")
+    assert ok_url("https://vimeo.com/1") and ok_url("http://example.org/v.mp4")
+    assert not ok_url("--exec=rm") and not ok_url("file:///etc/passwd") and not ok_url("https:///nohost") and not ok_url("ftp://a/b")
     assert "-x" in ytdlp_args("u", "720", "mp3", ".") and "res:720" in ytdlp_args("u", "720", "mkv", ".")
     assert "vcodec:h264" in ytdlp_args("u", "2160", "mp4", ".")[-5] and ENCODERS[-1] == "libx264"
     assert ytdlp_args("u", "720", "mp4", "a%b")[ytdlp_args("u", "720", "mp4", "a%b").index("-o") + 1].startswith("a%%b")
