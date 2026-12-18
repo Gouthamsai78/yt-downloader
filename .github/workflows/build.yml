@@ -21,7 +21,7 @@ jobs:
         shell: bash
         run: |
           ./dist/YTDownloader.exe --headless &
-          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8765/ | grep -q "YT Downloader" && echo "up after ${i}s" && exit 0; sleep 1; done
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8765/ | grep -q "<form id=f>" && echo "up after ${i}s" && exit 0; sleep 1; done
           echo "app did not start"; exit 1
       # release files instead of build artifacts: the private repo's artifact storage quota fills up after a few builds
       - name: Publish the build to the "latest" release
